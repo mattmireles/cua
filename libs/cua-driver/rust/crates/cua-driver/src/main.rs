@@ -55,6 +55,11 @@ mod vnc_cli;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
+/// Exit status of a `serve` daemon whose serve thread panicked: Rust's own
+/// status for a panic that reaches `main`.
+#[cfg(target_os = "macos")]
+const SERVE_PANIC_EXIT_CODE: i32 = 101;
+
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -713,8 +718,18 @@ fn main() {
             let serve_handle = std::thread::Builder::new()
                 .name("cua-serve".into())
                 .spawn(move || {
-                    serve::run_serve_cmd(driver, &sp, pid_file, socket_lock);
-                    std::process::exit(0);
+                    // The main thread may be running the AppKit loop, which never
+                    // returns, so this thread alone ends the process. A panic must
+                    // end it too: otherwise the daemon outlives its host forever.
+                    let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve::run_serve_cmd(driver, &sp, pid_file, socket_lock)
+                    }));
+                    let status = if served.is_ok() {
+                        0
+                    } else {
+                        SERVE_PANIC_EXIT_CODE
+                    };
+                    std::process::exit(status);
                 })
                 .expect("spawn serve thread");
 
