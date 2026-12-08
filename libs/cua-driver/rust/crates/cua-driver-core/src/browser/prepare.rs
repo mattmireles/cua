@@ -1557,7 +1557,7 @@ impl BrowserEngine {
         pid: i64,
         foreground: bool,
     ) -> Result<(), BrowserRefusal> {
-        if foreground {
+        if foreground || self.platform.launched_with_debugging_port(pid) {
             return Ok(());
         }
         let Some(limitation) = self

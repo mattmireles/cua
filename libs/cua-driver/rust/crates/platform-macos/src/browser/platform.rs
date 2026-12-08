@@ -604,6 +604,18 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     Some(home.join(relative))
 }
 
+/// Whether argv carries a nonzero `--remote-debugging-port` (`=N` or a
+/// separate value). Port 0 asks for a random port and is still a command-line
+/// listener; only an absent flag or an empty value counts as none.
+fn has_debugging_port_argument(args: &[Vec<u8>]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        if let Some(value) = arg.strip_prefix(b"--remote-debugging-port=") {
+            return !value.is_empty();
+        }
+        arg == b"--remote-debugging-port" && args.get(index + 1).is_some_and(|v| !v.is_empty())
+    })
+}
+
 fn process_arguments(pid: i64) -> Result<Vec<Vec<u8>>, BrowserRefusal> {
     let pid = libc::pid_t::try_from(pid).map_err(|_| {
         BrowserRefusal::new(
@@ -964,6 +976,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
              whenever a new DevTools connection opens (sessions then share that one connection), \
              and turning remote debugging on needs Chrome in front",
         )
+    }
+
+    fn launched_with_debugging_port(&self, pid: i64) -> bool {
+        process_arguments(pid).is_ok_and(|args| has_debugging_port_argument(&args))
     }
 
     fn guard_background_attach(
@@ -2400,6 +2416,16 @@ mod tests {
         assert!(!is_chromium("Safari", "com.apple.Safari"));
         assert!(!is_chromium("Search", "com.example.Search"));
         assert!(!is_chromium("Operator", "com.example.Operator"));
+    }
+
+    #[test]
+    fn a_command_line_debugging_port_is_recognized() {
+        let args = |list: &[&str]| list.iter().map(|a| a.as_bytes().to_vec()).collect::<Vec<_>>();
+        assert!(has_debugging_port_argument(&args(&["Brave Browser", "--remote-debugging-port=9333"])));
+        assert!(has_debugging_port_argument(&args(&["x", "--remote-debugging-port", "0"])));
+        assert!(!has_debugging_port_argument(&args(&["x", "--remote-debugging-port="])));
+        assert!(!has_debugging_port_argument(&args(&["x", "--remote-debugging-port"])));
+        assert!(!has_debugging_port_argument(&args(&["x", "--remote-debugging-address=127.0.0.1"])));
     }
 
     #[test]

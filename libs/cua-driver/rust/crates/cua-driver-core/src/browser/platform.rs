@@ -425,6 +425,15 @@ pub trait BrowserPlatform: Send + Sync {
         None
     }
 
+    /// Whether `pid` was started with a command-line DevTools listener
+    /// (`--remote-debugging-port`). Such a browser shows no "Allow remote
+    /// debugging?" prompt for a new DevTools client and needs no setup, so
+    /// attaching to it never brings it forward and skips the background check.
+    /// `false` (the default) keeps the check.
+    fn launched_with_debugging_port(&self, _pid: i64) -> bool {
+        false
+    }
+
     /// Guard a background existing-profile attachment that
     /// [`Self::existing_profile_attach_background_limitation`] would refuse,
     /// when the platform can keep it out of the user's way: while the returned
@@ -676,6 +685,10 @@ mod tests {
                     "existing-profile attachment does not bring the browser forward",
                 ),
                 (
+                    "launched_with_debugging_port",
+                    "only consulted when an attach background limitation is declared",
+                ),
+                (
                     "guard_background_attach",
                     "only consulted when an attach background limitation is declared",
                 ),
@@ -724,6 +737,10 @@ mod tests {
                 (
                     "existing_profile_attach_background_limitation",
                     "existing-profile attachment does not bring the browser forward",
+                ),
+                (
+                    "launched_with_debugging_port",
+                    "only consulted when an attach background limitation is declared",
                 ),
                 (
                     "guard_background_attach",
