@@ -447,6 +447,36 @@ pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
         .any(|token| products.contains(&token))
 }
 
+/// Chromium family and product from the app's name and bundle id, falling
+/// back to its executable file name. A rebranded browser keeps its upstream
+/// executable: Botnet Browser (`com.botnet.browser`) runs Brave's
+/// `Brave Browser` binary, and neither its name nor its bundle id names a
+/// Chromium product.
+fn browser_identity(name: &str, bundle_id: &str, executable: &str) -> (bool, BrowserProduct) {
+    let chromium = is_chromium(name, bundle_id) || is_chromium(executable, "");
+    let product = match browser_product(name, bundle_id) {
+        BrowserProduct::Other if !executable.is_empty() => browser_product(executable, ""),
+        product => product,
+    };
+    (chromium, product)
+}
+
+/// File name of the process's executable (`Brave Browser`), or `None` when
+/// the kernel does not say.
+fn executable_name_for_pid(pid: i64) -> Option<String> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most `buffer.len()` bytes and returns
+    // the number written, or <= 0 on failure.
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buffer.truncate(len as usize);
+    let path = String::from_utf8(buffer).ok()?;
+    path.rsplit('/').next().map(str::to_owned)
+}
+
 fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
     let name = name.to_ascii_lowercase();
     let bundle_id = bundle_id.to_ascii_lowercase();
@@ -1034,7 +1064,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
-        let (app, fallback_name, fallback_bundle_id, electron_app) =
+        let (app, fallback_name, fallback_bundle_id, electron_app, executable) =
             tokio::task::spawn_blocking(move || {
                 let app = crate::apps::list_running_apps()
                     .into_iter()
@@ -1045,10 +1075,11 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 // (Obsidian is md.obsidian), so the bundled Electron Framework
                 // is what identifies them.
                 let electron_app = super::ElectronJs::is_electron(pid as i32);
-                (app, fallback_name, fallback_bundle_id, electron_app)
+                let executable = executable_name_for_pid(pid);
+                (app, fallback_name, fallback_bundle_id, electron_app, executable)
             })
             .await
-            .unwrap_or((None, None, None, false));
+            .unwrap_or((None, None, None, false, None));
         let name = app
             .as_ref()
             .map(|app| app.name.as_str())
@@ -1059,13 +1090,15 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             .and_then(|app| app.bundle_id.as_deref())
             .or(fallback_bundle_id.as_deref())
             .unwrap_or("");
-        let chromium = electron_app || is_chromium(name, bundle_id);
+        let (named_chromium, named_product) =
+            browser_identity(name, bundle_id, executable.as_deref().unwrap_or(""));
+        let chromium = electron_app || named_chromium;
         let webkit = bundle_id == "com.apple.Safari" || name.eq_ignore_ascii_case("Safari");
         let gecko = is_firefox(&format!("{name} {bundle_id}"));
         let product_kind = if electron_app {
             BrowserProduct::Electron
         } else {
-            browser_product(name, bundle_id)
+            named_product
         };
         let helper = name.to_ascii_lowercase().contains("helper")
             || bundle_id.to_ascii_lowercase().contains(".helper")
@@ -2367,6 +2400,27 @@ mod tests {
         assert!(!is_chromium("Safari", "com.apple.Safari"));
         assert!(!is_chromium("Search", "com.example.Search"));
         assert!(!is_chromium("Operator", "com.example.Operator"));
+    }
+
+    #[test]
+    fn rebranded_browser_is_identified_by_its_upstream_executable() {
+        assert_eq!(
+            browser_identity("Botnet Browser", "com.botnet.browser", "Brave Browser"),
+            (true, BrowserProduct::Brave)
+        );
+        // The name and bundle id still win when they identify a product.
+        assert_eq!(
+            browser_identity("Google Chrome", "com.google.Chrome", "Brave Browser"),
+            (true, BrowserProduct::GoogleChrome)
+        );
+        assert_eq!(
+            browser_identity("Search", "com.example.Search", "Search"),
+            (false, BrowserProduct::Other)
+        );
+        assert_eq!(
+            browser_identity("Botnet Browser", "com.botnet.browser", ""),
+            (false, BrowserProduct::Other)
+        );
     }
 
     #[test]
