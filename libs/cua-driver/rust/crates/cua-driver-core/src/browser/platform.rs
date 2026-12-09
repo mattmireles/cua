@@ -420,7 +420,9 @@ pub trait BrowserPlatform: Send + Sync {
     /// consent prompt. `None` (the default) means attachment needs no
     /// background check. When this returns `Some` and the browser is not the
     /// frontmost app, a background `browser_prepare` refuses with
-    /// `background_unavailable` before discovery, setup or connection.
+    /// `background_unavailable` before discovery, setup or connection, or,
+    /// for a browser [`Self::launched_with_debugging_port`], before setup when
+    /// discovery finds no endpoint.
     fn existing_profile_attach_background_limitation(&self) -> Option<&'static str> {
         None
     }

@@ -1550,8 +1550,10 @@ impl BrowserEngine {
 
     /// Refuse a background attachment the platform cannot make without
     /// bringing the browser in front of the user's app. Runs after the
-    /// read-only target proofs and before discovery, setup or any connection,
-    /// so a refusal has no visible effect.
+    /// read-only target proofs and before discovery, setup or any connection;
+    /// for a browser started with `--remote-debugging-port` it runs after the
+    /// read-only discovery and only when setup is needed. Either way it runs
+    /// before anything visible, so a refusal has no visible effect.
     fn existing_profile_background_check(
         &self,
         pid: i64,

@@ -247,7 +247,10 @@ forward, and reverts Chrome's own brief activations (its consent window opens
 on Chrome's Space, out of the user's sight) within milliseconds, giving the
 user's window front and key status back. On the user's Space, while another
 app is in front, `browser_prepare` with `strategy.kind:"existing_profile"`
-refuses with `background_unavailable` before it opens a tab or connects. Keep
+refuses with `background_unavailable` before it opens a tab or connects. A
+browser started with `--remote-debugging-port` raises no consent prompt, so
+when its endpoint is already listening it attaches in the background on any
+Space. Keep
 or put Chrome on another Space, or pass `delivery_mode:"foreground"` only when
 nobody is using the screen or the user agreed to Chrome coming forward; the
 driver then brings the previous app back and reports
