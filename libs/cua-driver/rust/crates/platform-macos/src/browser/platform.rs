@@ -604,8 +604,8 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     Some(home.join(relative))
 }
 
-/// Whether argv carries a nonzero `--remote-debugging-port` (`=N` or a
-/// separate value). Port 0 asks for a random port and is still a command-line
+/// Whether argv carries `--remote-debugging-port` with a value (`=N` or a
+/// separate word). Port 0 asks for a random port and is still a command-line
 /// listener; only an absent flag or an empty value counts as none.
 fn has_debugging_port_argument(args: &[Vec<u8>]) -> bool {
     args.iter().enumerate().any(|(index, arg)| {

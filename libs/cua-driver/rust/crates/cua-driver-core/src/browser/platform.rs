@@ -427,9 +427,10 @@ pub trait BrowserPlatform: Send + Sync {
 
     /// Whether `pid` was started with a command-line DevTools listener
     /// (`--remote-debugging-port`). Such a browser shows no "Allow remote
-    /// debugging?" prompt for a new DevTools client and needs no setup, so
-    /// attaching to it never brings it forward and skips the background check.
-    /// `false` (the default) keeps the check.
+    /// debugging?" prompt for a new DevTools client, so an attach that finds
+    /// its endpoint skips the background check; when discovery finds none and
+    /// setup is needed, the check still runs before setup. `false` (the
+    /// default) runs the check first, as before.
     fn launched_with_debugging_port(&self, _pid: i64) -> bool {
         false
     }
@@ -686,7 +687,7 @@ mod tests {
                 ),
                 (
                     "launched_with_debugging_port",
-                    "only consulted when an attach background limitation is declared",
+                    "it only defers the attach background check, which this platform does not declare",
                 ),
                 (
                     "guard_background_attach",
@@ -740,7 +741,7 @@ mod tests {
                 ),
                 (
                     "launched_with_debugging_port",
-                    "only consulted when an attach background limitation is declared",
+                    "it only defers the attach background check, which this platform does not declare",
                 ),
                 (
                     "guard_background_attach",

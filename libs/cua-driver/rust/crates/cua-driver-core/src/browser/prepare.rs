@@ -1557,7 +1557,7 @@ impl BrowserEngine {
         pid: i64,
         foreground: bool,
     ) -> Result<(), BrowserRefusal> {
-        if foreground || self.platform.launched_with_debugging_port(pid) {
+        if foreground {
             return Ok(());
         }
         let Some(limitation) = self
@@ -1688,7 +1688,13 @@ impl BrowserEngine {
             ));
         }
         self.native_window_checked(pid, window_id).await?;
-        self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        // A browser started with its own DevTools port shows no consent prompt, so the background check
+        // waits until discovery shows the attach needs setup. Discovery is read-only: a refusal there
+        // still has no visible effect.
+        let port_launched = self.platform.launched_with_debugging_port(pid);
+        if !port_launched {
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         let fingerprint = self.platform.process_fingerprint(pid).await?;
         let mut setup = ExistingProfileSetupOutcome::default();
         let setup_request = ExistingProfileSetupRequest {
@@ -1702,6 +1708,9 @@ impl BrowserEngine {
             .discover_existing_profile_endpoint(pid)
             .await?;
         if endpoint.is_none() {
+            if port_launched {
+                self.existing_profile_background_check(pid, request.foreground || guarded)?;
+            }
             setup = self
                 .platform
                 .setup_existing_profile_endpoint(setup_request.clone())

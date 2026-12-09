@@ -1101,6 +1101,10 @@ struct FixtureFocus {
     /// The browser window is on another Space than the user's: the platform
     /// can guard a background attach.
     browser_off_space: bool,
+    /// The browser was started with `--remote-debugging-port`.
+    port_launched: bool,
+    /// Discovery finds the existing profile's DevTools endpoint without setup.
+    endpoint_open: bool,
     guards: StdMutex<Vec<(i64, u64)>>,
     /// A live background guard puts the user's app straight back when the
     /// browser brings itself forward, and records that it did.
@@ -1162,6 +1166,10 @@ impl BrowserPlatform for FixturePlatform {
 
     fn frontmost_app_pid(&self) -> Option<i64> {
         *self.focus.frontmost.lock().unwrap()
+    }
+
+    fn launched_with_debugging_port(&self, _pid: i64) -> bool {
+        self.focus.port_launched
     }
 
     fn guard_background_attach(
@@ -1597,6 +1605,7 @@ async fn attach_fixture(
     let state = Arc::new(StdMutex::new(FixtureState::default()));
     let server = MockCdpServer::start(fixture_handler(state.clone())).await;
     let setup_invoked = Arc::new(AtomicBool::new(false));
+    let endpoint_open = focus.endpoint_open;
     let focus = Arc::new(focus);
     let provider = Arc::new(FixtureProtectedProvider {
         consent_seen: AtomicBool::new(false),
@@ -1609,7 +1618,7 @@ async fn attach_fixture(
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
             managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
-            existing_endpoint_visible: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(endpoint_open)),
             setup_invoked: setup_invoked.clone(),
             setup_aborted: Arc::new(AtomicBool::new(false)),
             stall_consent: false,
@@ -2245,6 +2254,57 @@ async fn background_existing_profile_attach_refuses_before_any_visible_effect() 
         "a background refusal must not ask for consent"
     );
     assert!(focus.restores.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_port_launched_browser_with_its_endpoint_attaches_in_the_background() {
+    // The user's app (pid 99) is in front; pid 1 was started with its own
+    // DevTools port, so it raises no consent prompt and needs no setup.
+    let (f, focus, _) = attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(99)),
+        port_launched: true,
+        endpoint_open: true,
+        ..FixtureFocus::default()
+    })
+    .await;
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", structured(&result));
+    assert!(!f.setup_invoked.load(Ordering::SeqCst));
+    assert!(focus.restores.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_port_launched_browser_that_needs_setup_still_refuses_in_the_background() {
+    // The flag is present but no endpoint is found (for example a
+    // non-loopback address), so attaching needs the setup page and the
+    // consent prompt: the background check applies before setup.
+    let (f, _, provider) = attach_fixture(FixtureFocus {
+        attach_activates_browser: true,
+        frontmost: StdMutex::new(Some(99)),
+        port_launched: true,
+        endpoint_open: false,
+        ..FixtureFocus::default()
+    })
+    .await;
+    let result = BrowserPrepareTool::new(f.engine.clone())
+        .invoke(json!({
+            "pid": 1,
+            "window_id": 7,
+            "session": SESSION,
+            "strategy": { "kind": "existing_profile" }
+        }))
+        .await;
+    assert_eq!(structured(&result)["code"], "background_unavailable", "{}", structured(&result));
+    assert!(!f.setup_invoked.load(Ordering::SeqCst), "the refusal must come before setup");
+    assert!(!provider.consent_seen.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
