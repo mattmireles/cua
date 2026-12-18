@@ -17,7 +17,9 @@
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
-use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
+use super::window_scope::{
+    decide_window_scope_with_menu_bar, ScopeDecision, TopLevelCandidate, WindowScope,
+};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
 use std::time::Instant;
@@ -334,6 +336,23 @@ pub(crate) fn walk_native_chrome_bounded(
         DEFAULT_MAX_DEPTH,
         WalkBudget::nodes_only(max_elements),
         false,
+        false,
+    )
+}
+
+/// Walk the approved window's AX tree (native chrome + web content) while
+/// skipping the application's `AXMenuBar`. Browser setup/verification never
+/// reads menu items, so skipping `AXMenuBar` avoids walking thousands of
+/// bookmark menu items on every poll.
+pub(crate) fn walk_window_without_menu_bar(pid: i32, window_id: u32) -> TreeWalkResult {
+    walk_tree_with_web_content(
+        pid,
+        Some(window_id),
+        None,
+        DEFAULT_MAX_DEPTH,
+        WalkBudget::nodes_only(DEFAULT_MAX_ELEMENTS),
+        true,
+        false,
     )
 }
 
@@ -348,7 +367,7 @@ pub fn walk_tree_budgeted(
     max_depth: usize,
     budget: WalkBudget,
 ) -> TreeWalkResult {
-    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true)
+    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true, true)
 }
 
 fn walk_tree_with_web_content(
@@ -358,6 +377,7 @@ fn walk_tree_with_web_content(
     max_depth: usize,
     mut budget: WalkBudget,
     include_web_content: bool,
+    include_menu_bar: bool,
 ) -> TreeWalkResult {
     let mut nodes: Vec<AXNode> = Vec::new();
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
@@ -416,8 +436,14 @@ fn walk_tree_with_web_content(
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision =
-                scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
+            let decision = scope_top_level(
+                &mut top_level,
+                pid,
+                wid,
+                ax_windows_error,
+                include_menu_bar,
+                &mut enumeration,
+            );
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
@@ -561,6 +587,7 @@ unsafe fn scope_top_level(
     pid: i32,
     wid: u32,
     ax_windows_error: Option<AXError>,
+    include_menu_bar: bool,
     enumeration: &mut AXEnumerationSummary,
 ) -> ScopeDecision {
     let mut candidates: Vec<TopLevelCandidate> = top_level
@@ -593,7 +620,7 @@ unsafe fn scope_top_level(
             }
         }
     }
-    decide_window_scope(&candidates, wid, ax_windows_error, || {
+    decide_window_scope_with_menu_bar(&candidates, wid, ax_windows_error, include_menu_bar, || {
         crate::windows::resolve_window_owner(pid, wid)
     })
 }

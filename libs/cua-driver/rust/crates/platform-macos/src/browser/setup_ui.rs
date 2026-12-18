@@ -17,11 +17,14 @@ use cua_driver_core::browser::{
 use cua_driver_core::security_prompt::PromptInput;
 
 use crate::ax::bindings::{
-    copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
-    kAXErrorSuccess, perform_action, set_bool_attr_true, set_string_attr, AXUIElementRef,
+    copy_binary_attr, copy_bool_attr, copy_children, copy_element_attr, copy_number_attr,
+    copy_string_attr, element_destroyed, element_screen_center, focused_element_of_pid,
+    kAXErrorSuccess, perform_action, set_bool_attr_true, set_string_attr,
+    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 use crate::ax::tree::{
-    walk_native_chrome_bounded, walk_tree, AXNode, TreeWalkResult, DEFAULT_MAX_ELEMENTS,
+    walk_native_chrome_bounded, walk_tree, walk_window_without_menu_bar, with_menus_collapsed,
+    AXNode, TreeWalkResult, DEFAULT_MAX_ELEMENTS,
 };
 
 fn field_equals(node: &AXNode, expected: &str) -> bool {
@@ -64,6 +67,29 @@ fn tab_name_matches_title(node: &AXNode, title: &str) -> bool {
                 .is_some_and(|head| head.eq_ignore_ascii_case(title))
                 && name[title.len()..].starts_with(" - ")
     })
+}
+
+/// Bounded attempt helper for short UI retry sequences; panics if `max_attempts == 0`.
+fn retry_bounded_attempts<T, E>(
+    max_attempts: usize,
+    mut attempt: impl FnMut(usize) -> Result<T, E>,
+) -> Result<T, E> {
+    assert!(max_attempts > 0);
+    let mut index = 0;
+    loop {
+        index += 1;
+        match attempt(index) {
+            Ok(value) => return Ok(value),
+            Err(_) if index < max_attempts => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+const FOREGROUND_URL_TYPE_ATTEMPTS: usize = 2;
+
+fn collapsed_tab_close_timed_out(attempts: usize, now: Instant, deadline: Instant) -> bool {
+    attempts >= 2 && now >= deadline
 }
 
 /// How long the omnibox may take to apply queued setup keystrokes.
@@ -170,7 +196,7 @@ fn initial_setup_tree(
         return native;
     }
     release_actionable_nodes(&native.nodes);
-    walk_tree(pid, Some(window_id), None)
+    walk_window_without_menu_bar(pid, window_id)
 }
 
 fn setup_page_proven(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor) -> bool {
@@ -422,12 +448,68 @@ fn is_same_element(left: usize, right: usize) -> bool {
     unsafe { CFEqual(left as CFTypeRef, right as CFTypeRef) != 0 }
 }
 
-fn select_new_tab_close_button(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupTabCloseTarget {
+    CloseButton(usize),
+    TabWithoutCloseButton(usize),
+}
+
+impl SetupTabCloseTarget {
+    fn element_ptr(self) -> usize {
+        match self {
+            Self::CloseButton(ptr) | Self::TabWithoutCloseButton(ptr) => ptr,
+        }
+    }
+}
+
+fn tab_child_close_buttons(
+    nodes: &[AXNode],
+    tab_index: usize,
+    tab_depth: usize,
+    same_element: impl Fn(usize, usize) -> bool,
+    descriptor: &BrowserSetupDescriptor,
+) -> Result<Vec<usize>, BrowserRefusal> {
+    let end = nodes
+        .iter()
+        .enumerate()
+        .skip(tab_index + 1)
+        .find(|(_, node)| node.depth <= tab_depth)
+        .map_or(nodes.len(), |(index, _)| index);
+    let close_buttons = distinct_elements(
+        nodes[tab_index + 1..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.role == "AXButton"
+                    && descriptor
+                        .tab_close_labels
+                        .iter()
+                        .any(|label| field_equals(node, label))
+                    && has_action(node, "AXPress")
+            }),
+        same_element,
+    );
+    if close_buttons.len() > 1 {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "the newly created {} tab has multiple Close buttons",
+                descriptor.product_name
+            ),
+        ));
+    }
+    Ok(close_buttons
+        .into_iter()
+        .map(|(_, node)| node.element_ptr)
+        .collect())
+}
+
+fn select_new_tab_close_target(
     before: &[AXNode],
     after: &[AXNode],
     same_element: impl Fn(usize, usize) -> bool,
     descriptor: &BrowserSetupDescriptor,
-) -> Result<Option<usize>, BrowserRefusal> {
+) -> Result<Option<SetupTabCloseTarget>, BrowserRefusal> {
     let prior_tabs = before
         .iter()
         .filter(|node| node.role == "AXRadioButton" && node.element_index.is_some())
@@ -456,55 +538,30 @@ fn select_new_tab_close_button(
             ))
         }
     };
-    let end = after
-        .iter()
-        .enumerate()
-        .skip(tab_index + 1)
-        .find(|(_, node)| node.depth <= tab.depth)
-        .map_or(after.len(), |(index, _)| index);
-    let close_buttons = distinct_elements(
-        after[tab_index + 1..end]
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.role == "AXButton"
-                    && descriptor
-                        .tab_close_labels
-                        .iter()
-                        .any(|label| field_equals(node, label))
-                    && has_action(node, "AXPress")
-            }),
-        same_element,
-    );
+    let close_buttons =
+        tab_child_close_buttons(after, tab_index, tab.depth, &same_element, descriptor)?;
     match close_buttons.as_slice() {
-        [(_, node)] => Ok(Some(node.element_ptr)),
-        [] => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "the newly created {} tab has no exact Close button",
-                descriptor.product_name
-            ),
-        )),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "the newly created {} tab has multiple Close buttons",
-                descriptor.product_name
-            ),
-        )),
+        [close_ptr] => Ok(Some(SetupTabCloseTarget::CloseButton(*close_ptr))),
+        // Collapsed vertical tabs omit child Close buttons until the tab strip
+        // is expanded; track the newly created AXRadioButton so we can expand,
+        // press its exact Close button, and collapse back during teardown.
+        [] => Ok(Some(SetupTabCloseTarget::TabWithoutCloseButton(
+            tab.element_ptr,
+        ))),
+        _ => unreachable!("tab_child_close_buttons refuses >1 distinct Close buttons"),
     }
 }
 
-fn new_tab_close_button(
+fn new_tab_close_target(
     before: &[AXNode],
     after: &[AXNode],
     descriptor: &BrowserSetupDescriptor,
-) -> Result<Option<usize>, BrowserRefusal> {
-    let element = select_new_tab_close_button(before, after, is_same_element, descriptor)?;
-    if let Some(element) = element {
-        unsafe { CFRetain(element as CFTypeRef) };
+) -> Result<Option<SetupTabCloseTarget>, BrowserRefusal> {
+    let target = select_new_tab_close_target(before, after, is_same_element, descriptor)?;
+    if let Some(target) = target {
+        unsafe { CFRetain(target.element_ptr() as CFTypeRef) };
     }
-    Ok(element)
+    Ok(target)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,7 +1039,7 @@ fn press_pixel_checkbox(
                 anyhow::bail!("the approved browser lost foreground before the setup click");
             }
         }
-        let current = walk_tree(pid, Some(window_id), None);
+        let current = walk_window_without_menu_bar(pid, window_id);
         let validation = (|| {
             if current.truncated
                 || !navigation_committed
@@ -1080,11 +1137,11 @@ fn toggle_checkbox_by_keyboard(
             _ => None,
         }
     };
-    let mut tree = walk_tree(pid, Some(window_id), None);
+    let mut tree = walk_window_without_menu_bar(pid, window_id);
     let mut checkbox = find(&tree);
     if checkbox.is_none() {
         release_actionable_nodes(&tree.nodes);
-        tree = walk_tree(pid, None, None);
+        tree = with_menus_collapsed(true, || walk_tree(pid, None, None));
         checkbox = find(&tree);
     }
     let Some(checkbox) = checkbox else {
@@ -1113,8 +1170,10 @@ fn checkbox_state(value: Option<bool>) -> Result<CheckboxState, BrowserRefusal> 
 }
 
 pub struct SetupUiHandle {
+    pid: i32,
+    window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
-    close_button: Option<usize>,
+    close_target: Option<SetupTabCloseTarget>,
     enable_attempted: bool,
     trusted_checkbox_fallback_attempted: bool,
     pixel_checkbox_attempts: u8,
@@ -1128,6 +1187,352 @@ pub struct SetupUiHandle {
     pub focused_setup_address_field: bool,
     pub foregrounded_window: bool,
     pub injected_global_input: bool,
+}
+
+fn find_tab_close_button_in_tree(
+    nodes: &[AXNode],
+    tab_element: usize,
+    descriptor: &BrowserSetupDescriptor,
+) -> Result<Option<(usize, Option<bool>)>, BrowserRefusal> {
+    let matching_tabs = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.role == "AXRadioButton"
+                && node.element_index.is_some()
+                && is_same_element(node.element_ptr, tab_element)
+        })
+        .collect::<Vec<_>>();
+    let Some((_, first_tab)) = matching_tabs.first().copied() else {
+        return Ok(None);
+    };
+    let mut close_buttons = Vec::new();
+    for &(tab_index, tab) in &matching_tabs {
+        close_buttons.extend(tab_child_close_buttons(
+            nodes,
+            tab_index,
+            tab.depth,
+            is_same_element,
+            descriptor,
+        )?);
+    }
+    let mut distinct_close = Vec::new();
+    for ptr in close_buttons {
+        if !distinct_close
+            .iter()
+            .any(|known| is_same_element(*known, ptr))
+        {
+            distinct_close.push(ptr);
+        }
+    }
+    match distinct_close.as_slice() {
+        [] => Ok(None),
+        [close_ptr] => Ok(Some((*close_ptr, first_tab.selected))),
+        _ => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "the newly created {} tab has multiple Close buttons",
+                descriptor.product_name
+            ),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedTabCloseProof {
+    AlreadySelected,
+    NeedsSelection,
+    Refuse,
+}
+
+fn can_close_selected_tab_via_shortcut(
+    nodes: &[AXNode],
+    tab_element: usize,
+    same_element: impl Fn(usize, usize) -> bool,
+) -> SelectedTabCloseProof {
+    let tabs = distinct_elements(
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.role == "AXRadioButton" && node.element_index.is_some()),
+        &same_element,
+    );
+    if tabs.len() < 2 {
+        return SelectedTabCloseProof::Refuse;
+    }
+    let matches = tabs
+        .into_iter()
+        .filter(|(_, node)| same_element(node.element_ptr, tab_element))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [(_, tab)] if tab.selected == Some(true) => SelectedTabCloseProof::AlreadySelected,
+        [(_, _)] => SelectedTabCloseProof::NeedsSelection,
+        _ => SelectedTabCloseProof::Refuse,
+    }
+}
+
+fn is_plain_cmd_w_menu_item(cmd_char: &str, modifiers: i64, enabled: Option<bool>) -> bool {
+    cmd_char.eq_ignore_ascii_case("w") && modifiers == 0 && enabled != Some(false)
+}
+
+fn press_close_tab_menu_item(pid: i32) -> bool {
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app, 1.0) };
+    let bar = unsafe { copy_element_attr(app, "AXMenuBar") };
+    unsafe { CFRelease(app as CFTypeRef) };
+    let Some(bar) = bar else {
+        return false;
+    };
+    let mut closed = false;
+    for top in unsafe { copy_children(bar) } {
+        if !closed {
+            let title = unsafe { copy_string_attr(top, "AXTitle") }.unwrap_or_default();
+            if !matches!(title.trim(), "Apple" | "Bookmarks") {
+                for child in unsafe { copy_children(top) } {
+                    if !closed
+                        && unsafe { copy_string_attr(child, "AXRole") }.as_deref() == Some("AXMenu")
+                    {
+                        unsafe { AXUIElementSetMessagingTimeout(child, 1.0) };
+                        for item in unsafe { copy_children(child) } {
+                            if !closed {
+                                let cmd_char =
+                                    unsafe { copy_string_attr(item, "AXMenuItemCmdChar") }
+                                        .unwrap_or_default();
+                                if !cmd_char.is_empty() {
+                                    let modifiers =
+                                        unsafe { copy_number_attr(item, "AXMenuItemCmdModifiers") }
+                                            .unwrap_or(0.0)
+                                            as i64;
+                                    let enabled = unsafe { copy_bool_attr(item, "AXEnabled") };
+                                    if is_plain_cmd_w_menu_item(&cmd_char, modifiers, enabled) {
+                                        closed = unsafe { perform_action(item, "AXPress") }
+                                            == kAXErrorSuccess;
+                                    }
+                                }
+                            }
+                            unsafe { CFRelease(item as CFTypeRef) };
+                        }
+                    }
+                    unsafe { CFRelease(child as CFTypeRef) };
+                }
+            }
+        }
+        unsafe { CFRelease(top as CFTypeRef) };
+    }
+    unsafe { CFRelease(bar as CFTypeRef) };
+    closed
+}
+
+fn close_tab_via_key_shortcut(tab_element: usize, pid: i32, window_id: u32) -> bool {
+    let tree = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+    let proof = can_close_selected_tab_via_shortcut(&tree.nodes, tab_element, is_same_element);
+    release_actionable_nodes(&tree.nodes);
+    match proof {
+        SelectedTabCloseProof::Refuse => return false,
+        SelectedTabCloseProof::NeedsSelection => {
+            if unsafe { perform_action(tab_element as AXUIElementRef, "AXPress") }
+                != kAXErrorSuccess
+            {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            let verify = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+            let verified =
+                can_close_selected_tab_via_shortcut(&verify.nodes, tab_element, is_same_element);
+            release_actionable_nodes(&verify.nodes);
+            if verified != SelectedTabCloseProof::AlreadySelected {
+                return false;
+            }
+        }
+        SelectedTabCloseProof::AlreadySelected => {}
+    }
+
+    let Ok(_key_scope) = crate::input::skylight::enter_exact_window_key(pid, window_id) else {
+        return false;
+    };
+    if unsafe { element_destroyed(tab_element as AXUIElementRef) } {
+        return true;
+    }
+    let confirm = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+    let confirmed =
+        can_close_selected_tab_via_shortcut(&confirm.nodes, tab_element, is_same_element);
+    release_actionable_nodes(&confirm.nodes);
+    if confirmed != SelectedTabCloseProof::AlreadySelected {
+        return false;
+    }
+    if !press_close_tab_menu_item(pid)
+        && crate::input::keyboard::hotkey_no_auth(pid, "w", &["cmd"]).is_err()
+    {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if unsafe { element_destroyed(tab_element as AXUIElementRef) } {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn browser_is_frontmost(pid: i32, window_id: u32) -> bool {
+    crate::input::skylight::front_process_matches(pid, window_id)
+        .unwrap_or_else(|| crate::apps::frontmost_pid() == Some(pid))
+}
+
+fn close_tab_target(
+    target: SetupTabCloseTarget,
+    pid: i32,
+    window_id: u32,
+    descriptor: &BrowserSetupDescriptor,
+) -> bool {
+    struct OwnedAxElement(AXUIElementRef);
+    impl Drop for OwnedAxElement {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0 as CFTypeRef) };
+        }
+    }
+    struct CollapseTabsGuard {
+        pid: i32,
+        window_id: u32,
+        active: bool,
+    }
+    impl Drop for CollapseTabsGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let tree = walk_native_chrome_bounded(self.pid, self.window_id, DEFAULT_MAX_ELEMENTS);
+            if let Ok(Some(collapse)) =
+                unique_actionable(&tree.nodes, "AXButton", "Minimize Tabs", "AXPress")
+            {
+                let _ = unsafe { perform_action(collapse as AXUIElementRef, "AXPress") };
+            }
+            release_actionable_nodes(&tree.nodes);
+        }
+    }
+
+    match target {
+        SetupTabCloseTarget::CloseButton(element) => {
+            let _owned = OwnedAxElement(element as AXUIElementRef);
+            if unsafe { perform_action(element as AXUIElementRef, "AXPress") } != kAXErrorSuccess {
+                return false;
+            }
+            // Let Chromium finish its tab-close animation so callers immediately
+            // observe the closed tab in AX and CDP.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !unsafe { element_destroyed(element as AXUIElementRef) }
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            true
+        }
+        SetupTabCloseTarget::TabWithoutCloseButton(tab_element) => {
+            let _owned = OwnedAxElement(tab_element as AXUIElementRef);
+            if unsafe { element_destroyed(tab_element as AXUIElementRef) } {
+                return true;
+            }
+            let initial = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+            if let Ok(Some((close_ptr, _))) =
+                find_child_close_button_for_tab(&initial.nodes, tab_element, descriptor)
+            {
+                let closed = unsafe { perform_action(close_ptr as AXUIElementRef, "AXPress") }
+                    == kAXErrorSuccess;
+                release_actionable_nodes(&initial.nodes);
+                return closed;
+            }
+            release_actionable_nodes(&initial.nodes);
+
+            // Brave collapsed vertical tabs can keep per-tab Close buttons
+            // absent even after clicking Expand Tabs; closing the proven
+            // selected setup tab via NSMenu Cmd+W under an exact window key
+            // scope closes only that tab without touching sibling windows.
+            if close_tab_via_key_shortcut(tab_element, pid, window_id) {
+                return true;
+            }
+
+            let expand_tree = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+            let expand =
+                unique_actionable(&expand_tree.nodes, "AXButton", "Expand Tabs", "AXPress")
+                    .ok()
+                    .flatten();
+            let expanded = expand.is_some_and(|btn| unsafe {
+                perform_action(btn as AXUIElementRef, "AXPress") == kAXErrorSuccess
+            });
+            release_actionable_nodes(&expand_tree.nodes);
+            if !expanded {
+                return false;
+            }
+            let _collapse_guard = CollapseTabsGuard {
+                pid,
+                window_id,
+                active: true,
+            };
+            // Let the sidebar reveal child Close buttons before the first walk.
+            std::thread::sleep(Duration::from_millis(120));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut attempts = 0usize;
+            let mut selected_tab_once = false;
+            loop {
+                attempts += 1;
+                if unsafe { element_destroyed(tab_element as AXUIElementRef) } {
+                    return true;
+                }
+                let tree = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+                match find_child_close_button_for_tab(&tree.nodes, tab_element, descriptor) {
+                    Ok(Some((close_ptr, _))) => {
+                        let pressed =
+                            unsafe { perform_action(close_ptr as AXUIElementRef, "AXPress") };
+                        release_actionable_nodes(&tree.nodes);
+                        if pressed == kAXErrorSuccess {
+                            std::thread::sleep(Duration::from_millis(100));
+                            return true;
+                        }
+                        return false;
+                    }
+                    Ok(None) => {
+                        if !selected_tab_once {
+                            if let Some(tab_node) = tree.nodes.iter().find(|node| {
+                                node.role == "AXRadioButton"
+                                    && node.element_index.is_some()
+                                    && is_same_element(node.element_ptr, tab_element)
+                            }) {
+                                if tab_node.selected != Some(true) {
+                                    let _ = unsafe {
+                                        perform_action(tab_element as AXUIElementRef, "AXPress")
+                                    };
+                                }
+                                selected_tab_once = true;
+                            }
+                        }
+                        release_actionable_nodes(&tree.nodes);
+                    }
+                    Err(_) => {
+                        release_actionable_nodes(&tree.nodes);
+                        return false;
+                    }
+                }
+                if collapsed_tab_close_timed_out(attempts, Instant::now(), deadline) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn find_child_close_button_for_tab(
+    nodes: &[AXNode],
+    tab_element: usize,
+    descriptor: &BrowserSetupDescriptor,
+) -> Result<Option<(usize, Option<bool>)>, BrowserRefusal> {
+    find_tab_close_button_in_tree(nodes, tab_element, descriptor)
 }
 
 fn remote_debugging_cleanup_required(enabled: bool, mutation_possible: bool) -> bool {
@@ -1146,7 +1551,7 @@ impl SetupUiHandle {
         let mut pressed_rollback = false;
         let mut trusted_fallback_attempted = false;
         loop {
-            let tree = walk_tree(pid, Some(window_id), None);
+            let tree = walk_window_without_menu_bar(pid, window_id);
             let checkbox = exact_setup_checkbox(&tree, self.descriptor);
             let result = match checkbox {
                 Ok(Some(element)) => {
@@ -1305,12 +1710,10 @@ impl SetupUiHandle {
         pid: i32,
         window_id: u32,
     ) -> Result<Option<bool>, BrowserRefusal> {
-        let Some(element) = self.close_button.take() else {
+        let Some(target) = self.close_target.take() else {
             return Ok(None);
         };
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
-        if result == kAXErrorSuccess {
+        if close_tab_target(target, pid, window_id, self.descriptor) {
             return Ok(Some(true));
         }
         let product_name = self.descriptor.product_name;
@@ -1330,18 +1733,20 @@ impl SetupUiHandle {
     /// Close the temporary setup tab. `None` means the approved window was
     /// already displaying the exact setup page and no tab was opened.
     pub fn close(mut self) -> Option<bool> {
-        let element = self.close_button.take()?;
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
-        Some(result == kAXErrorSuccess)
+        let target = self.close_target.take()?;
+        Some(close_tab_target(
+            target,
+            self.pid,
+            self.window_id,
+            self.descriptor,
+        ))
     }
 }
 
 impl Drop for SetupUiHandle {
     fn drop(&mut self) {
-        if let Some(element) = self.close_button.take() {
-            let _ = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-            unsafe { CFRelease(element as CFTypeRef) };
+        if let Some(target) = self.close_target.take() {
+            let _ = close_tab_target(target, self.pid, self.window_id, self.descriptor);
         }
     }
 }
@@ -1407,8 +1812,10 @@ fn set_remote_debugging(
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
         Ok(Some(_)) => SetupUiHandle {
+            pid,
+            window_id,
             descriptor,
-            close_button: None,
+            close_target: None,
             enable_attempted: false,
             trusted_checkbox_fallback_attempted: false,
             pixel_checkbox_attempts: 0,
@@ -1452,10 +1859,10 @@ fn set_remote_debugging(
                 ));
             }
             let deadline = Instant::now() + Duration::from_secs(2);
-            let (created, close_button) = loop {
-                let created = walk_tree(pid, Some(window_id), None);
-                match new_tab_close_button(&initial.nodes, &created.nodes, descriptor) {
-                    Ok(Some(element)) => break (created, element),
+            let (created, close_target) = loop {
+                let created = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+                match new_tab_close_target(&initial.nodes, &created.nodes, descriptor) {
+                    Ok(Some(target)) => break (created, target),
                     Ok(None) if Instant::now() < deadline => {
                         release_actionable_nodes(&created.nodes);
                         std::thread::sleep(Duration::from_millis(100));
@@ -1493,8 +1900,10 @@ fn set_remote_debugging(
             };
             release_actionable_nodes(&initial.nodes);
             let mut handle = SetupUiHandle {
+                pid,
+                window_id,
                 descriptor,
-                close_button: Some(close_button),
+                close_target: Some(close_target),
                 enable_attempted: false,
                 trusted_checkbox_fallback_attempted: false,
                 pixel_checkbox_attempts: 0,
@@ -1580,7 +1989,7 @@ fn set_remote_debugging(
             // events routed to Chrome's pid while its window is key inside
             // Chrome only, so Chrome stays in the background.
             let showing_setup_page = || {
-                let tree = walk_tree(pid, Some(window_id), None);
+                let tree = walk_window_without_menu_bar(pid, window_id);
                 let shown = tree.nodes.iter().any(|node| {
                     node.role == "AXWindow"
                         && node.title.as_deref().is_some_and(|title| {
@@ -1626,7 +2035,7 @@ fn set_remote_debugging(
             } else {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let suggestion = loop {
-                    let popup = walk_tree(pid, Some(window_id), None);
+                    let popup = walk_window_without_menu_bar(pid, window_id);
                     match exact_omnibox_suggestion(&popup.nodes, descriptor) {
                         Ok(Some(element)) => break Ok(Some((popup, element))),
                         Ok(None) if Instant::now() < deadline => {
@@ -1670,11 +2079,15 @@ fn set_remote_debugging(
                             pid,
                             window_id,
                             || {
-                                std::thread::sleep(Duration::from_millis(60));
-                                if crate::apps::frontmost_pid() != Some(pid) {
-                                    anyhow::bail!(
-                                        "the approved browser lost foreground before setup navigation"
-                                    );
+                                std::thread::sleep(Duration::from_millis(30));
+                                let front_deadline = Instant::now() + Duration::from_millis(250);
+                                while !browser_is_frontmost(pid, window_id) {
+                                    if Instant::now() >= front_deadline {
+                                        anyhow::bail!(
+                                            "the approved browser lost foreground before setup navigation"
+                                        );
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
                                 }
                                 let exact_value = unsafe {
                                     copy_string_attr(omnibox as AXUIElementRef, "AXValue")
@@ -1687,61 +2100,148 @@ fn set_remote_debugging(
                                         "the exact address field no longer contained the fixed setup URL"
                                     );
                                 }
-                                let focused = unsafe {
-                                    perform_action(omnibox as AXUIElementRef, "AXPress")
+                                let is_omnibox_focused = || {
+                                    let focused_element = unsafe { focused_element_of_pid(pid) };
+                                    focused_element.is_some_and(|element| {
+                                        let matches = is_same_element(element as usize, omnibox);
+                                        unsafe { CFRelease(element as CFTypeRef) };
+                                        matches
+                                    })
                                 };
-                                if focused != kAXErrorSuccess {
-                                    anyhow::bail!(
-                                        "the exact address field became stale before setup navigation"
-                                    );
-                                }
-                                let _ = unsafe {
-                                    set_bool_attr_true(omnibox as AXUIElementRef, "AXFocused")
+                                let focus_omnibox = || -> anyhow::Result<()> {
+                                    let focused = unsafe {
+                                        perform_action(omnibox as AXUIElementRef, "AXPress")
+                                    };
+                                    if focused != kAXErrorSuccess {
+                                        anyhow::bail!(
+                                            "the exact address field became stale before setup navigation"
+                                        );
+                                    }
+                                    let _ = unsafe {
+                                        set_bool_attr_true(omnibox as AXUIElementRef, "AXFocused")
+                                    };
+                                    let focus_deadline =
+                                        Instant::now() + Duration::from_millis(300);
+                                    let mut reasserted = false;
+                                    loop {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                        if is_omnibox_focused() {
+                                            return Ok(());
+                                        }
+                                        if !reasserted {
+                                            let _ = unsafe {
+                                                set_bool_attr_true(
+                                                    omnibox as AXUIElementRef,
+                                                    "AXFocused",
+                                                )
+                                            };
+                                            reasserted = true;
+                                        }
+                                        if Instant::now() >= focus_deadline {
+                                            anyhow::bail!(
+                                                "the exact address field did not own keyboard focus"
+                                            );
+                                        }
+                                    }
                                 };
-                                std::thread::sleep(Duration::from_millis(60));
-                                let focused_element = unsafe { focused_element_of_pid(pid) };
-                                let exact_focus = focused_element.is_some_and(|element| {
-                                    let matches = is_same_element(element as usize, omnibox);
-                                    unsafe { CFRelease(element as CFTypeRef) };
-                                    matches
-                                });
-                                if !exact_focus {
-                                    anyhow::bail!(
-                                        "the exact address field did not own keyboard focus"
-                                    );
-                                }
-                                crate::input::keyboard::press_key_global(
+                                focus_omnibox()?;
+                                crate::security_prompt::refuse_frontmost_keys(
                                     PromptInput::Refuse,
-                                    "a",
-                                    &["cmd"],
                                 )?;
-                                std::thread::sleep(Duration::from_millis(30));
-                                crate::input::keyboard::type_text(pid, descriptor.setup_url)?;
-                                // The omnibox applies queued keystrokes
-                                // asynchronously; a single fixed-delay read
-                                // can observe a prefix of the URL. Poll the
-                                // exact value within a bound before refusing.
-                                let typed = await_exact_value(
-                                    || unsafe {
-                                        copy_string_attr(omnibox as AXUIElementRef, "AXValue")
+                                retry_bounded_attempts(
+                                    FOREGROUND_URL_TYPE_ATTEMPTS,
+                                    |attempt| {
+                                        if attempt > 1 {
+                                            let _ = crate::input::keyboard::press_key(
+                                                pid,
+                                                "escape",
+                                                &[],
+                                            );
+                                            std::thread::sleep(Duration::from_millis(30));
+                                            focus_omnibox()?;
+                                        }
+                                        if !browser_is_frontmost(pid, window_id) {
+                                            anyhow::bail!(
+                                                "the approved browser lost foreground before setup navigation"
+                                            );
+                                        }
+                                        // Clear via AXValue first, falling back to hotkey_no_auth
+                                        // (which reaches NSMenu Select All unlike auth-enveloped Cmd+A).
+                                        let _ = unsafe {
+                                            set_string_attr(
+                                                omnibox as AXUIElementRef,
+                                                "AXValue",
+                                                "",
+                                            )
+                                        };
+                                        std::thread::sleep(Duration::from_millis(30));
+                                        let cleared = unsafe {
+                                            copy_string_attr(
+                                                omnibox as AXUIElementRef,
+                                                "AXValue",
+                                            )
+                                        }
+                                        .is_none_or(|value| value.trim().is_empty());
+                                        if !cleared {
+                                            crate::input::keyboard::hotkey_no_auth(
+                                                pid,
+                                                "a",
+                                                &["cmd"],
+                                            )?;
+                                            std::thread::sleep(Duration::from_millis(40));
+                                            crate::input::keyboard::press_key(
+                                                pid,
+                                                "backspace",
+                                                &[],
+                                            )?;
+                                            std::thread::sleep(Duration::from_millis(30));
+                                        }
+                                        crate::input::keyboard::type_text(
+                                            pid,
+                                            descriptor.setup_url,
+                                        )?;
+                                        // The omnibox applies queued keystrokes
+                                        // asynchronously; a single fixed-delay read
+                                        // can observe a prefix of the URL. Poll the
+                                        // exact value within a bound before refusing.
+                                        await_exact_value(
+                                            || unsafe {
+                                                copy_string_attr(
+                                                    omnibox as AXUIElementRef,
+                                                    "AXValue",
+                                                )
+                                            },
+                                            descriptor.setup_url,
+                                            TYPED_URL_SETTLE_TIMEOUT,
+                                            Duration::from_millis(50),
+                                        )
+                                        .map_err(|observed| {
+                                            anyhow::anyhow!(
+                                                "trusted setup typing did not retain the fixed URL (observed {} of {} characters)",
+                                                observed.map_or(0, |value| value.trim().chars().count()),
+                                                descriptor.setup_url.chars().count()
+                                            )
+                                        })
                                     },
-                                    descriptor.setup_url,
-                                    TYPED_URL_SETTLE_TIMEOUT,
-                                    Duration::from_millis(50),
-                                );
-                                if let Err(observed) = typed {
-                                    anyhow::bail!(
-                                        "trusted setup typing did not retain the fixed URL (observed {} of {} characters)",
-                                        observed.map_or(0, |value| value.trim().chars().count()),
-                                        descriptor.setup_url.chars().count()
-                                    );
-                                }
-                                crate::input::keyboard::press_key_global(
-                                    PromptInput::Refuse,
-                                    "return",
-                                    &[],
                                 )?;
-                                std::thread::sleep(Duration::from_millis(100));
+                                crate::input::keyboard::press_key(pid, "return", &[])?;
+                                let nav_deadline = Instant::now() + Duration::from_millis(400);
+                                let mut committed = false;
+                                while Instant::now() < nav_deadline {
+                                    if showing_setup_page() || !is_omnibox_focused() {
+                                        committed = true;
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                if !committed && browser_is_frontmost(pid, window_id) {
+                                    crate::input::keyboard::press_key_global(
+                                        PromptInput::Refuse,
+                                        "return",
+                                        &[],
+                                    )?;
+                                    std::thread::sleep(Duration::from_millis(150));
+                                }
                                 Ok(())
                             },
                         )
@@ -1789,13 +2289,13 @@ fn set_remote_debugging(
 
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     loop {
-        let mut tree = walk_tree(pid, Some(window_id), None);
+        let mut tree = walk_window_without_menu_bar(pid, window_id);
         if super::platform::guarded_attach_active()
             && !tree.nodes.iter().any(|node| node.role == "AXCheckBox")
         {
             // A page loaded while Chrome is on another Space can be missing
             // from the window-scoped walk; the application walk reaches it.
-            let app_tree = walk_tree(pid, None, None);
+            let app_tree = with_menus_collapsed(true, || walk_tree(pid, None, None));
             if app_tree.nodes.iter().any(|node| node.role == "AXCheckBox") {
                 release_actionable_nodes(&tree.nodes);
                 tree = app_tree;
@@ -2873,9 +3373,24 @@ mod tests {
             tree_node("AXButton", Some("Close"), 21, 2),
         ];
         assert_eq!(
-            select_new_tab_close_button(&before, &after, |left, right| left == right, chrome(),)
+            select_new_tab_close_target(&before, &after, |left, right| left == right, chrome(),)
                 .unwrap(),
-            Some(21)
+            Some(SetupTabCloseTarget::CloseButton(21))
+        );
+    }
+
+    #[test]
+    fn new_tab_cleanup_tracks_collapsed_vertical_tab_without_close_button() {
+        let before = vec![tree_node("AXRadioButton", Some("Original"), 10, 1)];
+        let after = vec![
+            tree_node("AXRadioButton", Some("Original"), 10, 1),
+            tree_node("AXRadioButton", Some("New Tab"), 20, 1),
+            tree_node("AXButton", Some("New Tab"), 30, 1),
+        ];
+        assert_eq!(
+            select_new_tab_close_target(&before, &after, |left, right| left == right, chrome(),)
+                .unwrap(),
+            Some(SetupTabCloseTarget::TabWithoutCloseButton(20))
         );
     }
 
@@ -2890,7 +3405,7 @@ mod tests {
             tree_node("AXButton", Some("Close"), 31, 2),
         ];
         assert_eq!(
-            select_new_tab_close_button(&before, &after, |left, right| left == right, chrome(),)
+            select_new_tab_close_target(&before, &after, |left, right| left == right, chrome(),)
                 .unwrap_err()
                 .code,
             BrowserRefusalCode::BrowserWrongTargetRefused
@@ -2913,14 +3428,14 @@ mod tests {
             tree_node("AXButton", Some("Close"), 421, 2),
         ];
         assert_eq!(
-            select_new_tab_close_button(
+            select_new_tab_close_target(
                 &before,
                 &after,
                 |left, right| left % 100 == right % 100,
                 chrome(),
             )
             .unwrap(),
-            Some(21)
+            Some(SetupTabCloseTarget::CloseButton(21))
         );
     }
 
@@ -2931,7 +3446,7 @@ mod tests {
             tree_node("AXButton", Some("Close"), 21, 2),
             tree_node("AXButton", Some("Close"), 22, 2),
         ];
-        let error = select_new_tab_close_button(&[], &after, |l, r| l == r, chrome()).unwrap_err();
+        let error = select_new_tab_close_target(&[], &after, |l, r| l == r, chrome()).unwrap_err();
         assert_eq!(error.code, BrowserRefusalCode::BrowserWrongTargetRefused);
         assert!(error.message.contains("multiple Close buttons"));
     }
@@ -3076,5 +3591,90 @@ mod tests {
             checkbox_state(None).unwrap_err().code,
             BrowserRefusalCode::BrowserWrongTargetRefused
         );
+    }
+
+    #[test]
+    fn collapsed_tab_close_allows_second_attempt_after_slow_first_walk() {
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(500);
+        assert!(!collapsed_tab_close_timed_out(0, now, expired));
+        assert!(!collapsed_tab_close_timed_out(1, now, expired));
+        assert!(collapsed_tab_close_timed_out(2, now, expired));
+        assert!(!collapsed_tab_close_timed_out(
+            2,
+            now,
+            now + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn foreground_setup_typing_retries_once_and_fails_closed() {
+        let mut seen = Vec::new();
+        let recovered = retry_bounded_attempts(FOREGROUND_URL_TYPE_ATTEMPTS, |attempt| {
+            seen.push(attempt);
+            if attempt == 1 {
+                Err("transient drop")
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(recovered.unwrap(), "ok");
+        assert_eq!(seen, vec![1, 2]);
+
+        let mut exhausted = Vec::new();
+        let err = retry_bounded_attempts(FOREGROUND_URL_TYPE_ATTEMPTS, |attempt| {
+            exhausted.push(attempt);
+            Err::<(), _>(format!("attempt {attempt} failed"))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted, vec![1, 2]);
+        assert_eq!(err, "attempt 2 failed");
+    }
+
+    #[test]
+    fn selected_tab_shortcut_close_requires_exact_tab_and_multiple_tabs() {
+        let mut only_tab = tree_node("AXRadioButton", Some("Inspect"), 10, 1);
+        only_tab.selected = Some(true);
+        assert_eq!(
+            can_close_selected_tab_via_shortcut(&[only_tab], 10, |l, r| l == r),
+            SelectedTabCloseProof::Refuse
+        );
+
+        let original = tree_node("AXRadioButton", Some("Original"), 10, 1);
+        let mut selected_target = tree_node("AXRadioButton", Some("Inspect"), 20, 1);
+        selected_target.selected = Some(true);
+        assert_eq!(
+            can_close_selected_tab_via_shortcut(
+                &[original.clone(), selected_target.clone()],
+                20,
+                |l, r| l == r,
+            ),
+            SelectedTabCloseProof::AlreadySelected
+        );
+
+        let mut unselected_target = tree_node("AXRadioButton", Some("Inspect"), 20, 1);
+        unselected_target.selected = Some(false);
+        assert_eq!(
+            can_close_selected_tab_via_shortcut(
+                &[original.clone(), unselected_target],
+                20,
+                |l, r| l == r,
+            ),
+            SelectedTabCloseProof::NeedsSelection
+        );
+
+        assert_eq!(
+            can_close_selected_tab_via_shortcut(&[original, selected_target], 99, |l, r| l == r),
+            SelectedTabCloseProof::Refuse
+        );
+    }
+
+    #[test]
+    fn plain_cmd_w_menu_item_matcher_rejects_shifted_and_disabled_items() {
+        assert!(is_plain_cmd_w_menu_item("W", 0, Some(true)));
+        assert!(is_plain_cmd_w_menu_item("w", 0, None));
+        assert!(!is_plain_cmd_w_menu_item("W", 1, Some(true)));
+        assert!(!is_plain_cmd_w_menu_item("W", 0, Some(false)));
+        assert!(!is_plain_cmd_w_menu_item("Q", 0, Some(true)));
     }
 }

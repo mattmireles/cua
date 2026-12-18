@@ -144,6 +144,22 @@ const AUTOMATIC_CONSENT_BOUND: Duration = Duration::from_secs(4);
 /// nothing, and the next attempt raises another one.
 pub(crate) const PERSON_CONSENT_BOUND: Duration = Duration::from_secs(120);
 
+/// Total elapsed budget for an existing-profile attach before handing back a
+/// structured refusal. Keeps at least 30 s inside [`crate::daemon::REPLY_DEADLINE`]
+/// (150 s) for abandoned-prompt dismissal, setup rollback, frontmost-app
+/// restore, and daemon response serialization.
+const EXISTING_PROFILE_PREPARE_BUDGET: Duration = Duration::from_secs(115);
+
+fn remaining_person_wait(
+    started: Instant,
+    now: Instant,
+    budget: Duration,
+    cap: Duration,
+) -> Duration {
+    let elapsed = now.saturating_duration_since(started);
+    budget.saturating_sub(elapsed).min(cap)
+}
+
 /// Refusal for a prompt nobody answered before the attempt gave up.
 fn unanswered_consent_refusal(waited: Duration, cause: Option<BrowserRefusal>) -> BrowserRefusal {
     BrowserRefusal::new(
@@ -1608,6 +1624,8 @@ impl BrowserEngine {
             Unrestricted,
         }
 
+        let prepare_started = Instant::now();
+
         let pid = request.pid.ok_or_else(|| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserConsentRequired,
@@ -1881,7 +1899,12 @@ impl BrowserEngine {
         let person_wait = if guarded {
             Duration::ZERO
         } else {
-            PERSON_CONSENT_BOUND
+            remaining_person_wait(
+                prepare_started,
+                Instant::now(),
+                EXISTING_PROFILE_PREPARE_BUDGET,
+                PERSON_CONSENT_BOUND,
+            )
         };
         let (claimed, displayed_consent_prompt) = match claim_with_delayed_consent(
             claim_responsive_existing_profile_socket(
@@ -1927,23 +1950,36 @@ impl BrowserEngine {
         // broaden the approved target. Because Chrome can require consent for
         // each genuinely new browser-level socket, the one fresh dial handles
         // one exact browser-owned prompt against the same PID and window.
-        let retry = claim_with_delayed_consent(
-            claim_responsive_existing_profile_socket(
-                &self.pool,
-                &endpoint.ws_url,
-                grant.generation,
-            ),
-            |action| {
-                self.platform
-                    .handle_existing_profile_consent(BrowserConsentRequest {
-                        action,
-                        pid,
-                        window_id,
-                        attempt: 2,
-                    })
-            },
-            person_wait,
-        );
+        let retry = async {
+            let retry_person_wait = if guarded {
+                Duration::ZERO
+            } else {
+                remaining_person_wait(
+                    prepare_started,
+                    Instant::now(),
+                    EXISTING_PROFILE_PREPARE_BUDGET,
+                    PERSON_CONSENT_BOUND,
+                )
+            };
+            claim_with_delayed_consent(
+                claim_responsive_existing_profile_socket(
+                    &self.pool,
+                    &endpoint.ws_url,
+                    grant.generation,
+                ),
+                |action| {
+                    self.platform
+                        .handle_existing_profile_consent(BrowserConsentRequest {
+                            action,
+                            pid,
+                            window_id,
+                            attempt: 2,
+                        })
+                },
+                retry_person_wait,
+            )
+            .await
+        };
         let (claimed, initial_claim_error, fresh_consent_prompt) =
             match retry_claim_after_accepted_consent(claimed, displayed_consent_prompt, retry).await
             {
@@ -2977,5 +3013,32 @@ mod tests {
             ["--no-sandbox"]
         );
         assert!(flags(&[("CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX", "0")]).is_empty());
+    }
+
+    #[test]
+    fn existing_profile_prepare_budget_leaves_daemon_reply_headroom() {
+        assert!(
+            crate::daemon::REPLY_DEADLINE.saturating_sub(EXISTING_PROFILE_PREPARE_BUDGET)
+                >= Duration::from_secs(30)
+        );
+        let started = Instant::now();
+        assert_eq!(
+            remaining_person_wait(
+                started,
+                started + Duration::from_secs(10),
+                EXISTING_PROFILE_PREPARE_BUDGET,
+                PERSON_CONSENT_BOUND,
+            ),
+            Duration::from_secs(105)
+        );
+        assert_eq!(
+            remaining_person_wait(
+                started,
+                started + EXISTING_PROFILE_PREPARE_BUDGET + Duration::from_secs(5),
+                EXISTING_PROFILE_PREPARE_BUDGET,
+                PERSON_CONSENT_BOUND,
+            ),
+            Duration::ZERO
+        );
     }
 }

@@ -71,11 +71,11 @@ fn is_consent_prompt_title(title: &str) -> bool {
 /// the exact sheet without first walking every large browser window. The
 /// approved window and the other titled browser windows follow, for Chrome
 /// builds that expose the sheet only as a child of its parent window.
-fn consent_surface_ids(
+fn consent_surface_candidates(
     windows: impl IntoIterator<Item = crate::windows::WindowInfo>,
     pid: i32,
     approved_window_id: u32,
-) -> Vec<u32> {
+) -> Vec<(u32, bool)> {
     let mut windows = windows
         .into_iter()
         .filter(|window| {
@@ -92,10 +92,22 @@ fn consent_surface_ids(
     let mut seen = HashSet::new();
     prompts
         .into_iter()
-        .map(|window| window.window_id)
-        .chain(iter::once(approved_window_id))
-        .chain(browsers.into_iter().map(|window| window.window_id))
-        .filter(|window_id| seen.insert(*window_id))
+        .map(|window| (window.window_id, true))
+        .chain(iter::once((approved_window_id, false)))
+        .chain(browsers.into_iter().map(|window| (window.window_id, false)))
+        .filter(|(window_id, _)| seen.insert(*window_id))
+        .collect()
+}
+
+#[cfg(test)]
+fn consent_surface_ids(
+    windows: impl IntoIterator<Item = crate::windows::WindowInfo>,
+    pid: i32,
+    approved_window_id: u32,
+) -> Vec<u32> {
+    consent_surface_candidates(windows, pid, approved_window_id)
+        .into_iter()
+        .map(|(window_id, _)| window_id)
         .collect()
 }
 
@@ -240,16 +252,38 @@ impl Drop for ConsentTrees {
     }
 }
 
-fn read_consent_trees(pid: i32, window_id: u32) -> Result<ConsentTrees, BrowserRefusal> {
+fn collect_consent_trees<F>(
+    candidates: &[(u32, bool)],
+    mut walk: F,
+) -> Result<ConsentTrees, BrowserRefusal>
+where
+    F: FnMut(u32) -> TreeWalkResult,
+{
     let mut trees = ConsentTrees(Vec::new());
-    for candidate in consent_surface_ids(crate::windows::all_windows(), pid, window_id) {
-        trees.push(walk_native_chrome_bounded(
-            pid,
-            candidate,
-            CONSENT_MAX_ELEMENTS,
-        ))?;
+    let mut prompt_sheet_observed = false;
+    for &(candidate, is_prompt_title) in candidates {
+        let tree = walk(candidate);
+        let incomplete = tree.truncated || tree.walk.truncated();
+        if incomplete && !is_prompt_title && prompt_sheet_observed {
+            // A prompt-titled window already exposed the exact consent sheet;
+            // do not discard it just because an unrelated background browser
+            // window truncated.
+            drop(ConsentTrees(vec![tree.nodes]));
+            continue;
+        }
+        if !incomplete && is_prompt_title && remote_debugging_sheet_present(&tree.nodes) {
+            prompt_sheet_observed = true;
+        }
+        trees.push(tree)?;
     }
     Ok(trees)
+}
+
+fn read_consent_trees(pid: i32, window_id: u32) -> Result<ConsentTrees, BrowserRefusal> {
+    let candidates = consent_surface_candidates(crate::windows::all_windows(), pid, window_id);
+    collect_consent_trees(&candidates, |candidate| {
+        walk_native_chrome_bounded(pid, candidate, CONSENT_MAX_ELEMENTS)
+    })
 }
 
 fn settled_after_scan(
@@ -343,7 +377,7 @@ pub async fn handle(
             "the approved browser window is outside the macOS window-id range",
         )
     })?;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut deadline = Instant::now() + Duration::from_secs(4);
     let mut saw_prompt = false;
     let mut accepted_prompt = false;
     loop {
@@ -360,13 +394,21 @@ pub async fn handle(
             .iter()
             .any(|nodes| remote_debugging_sheet_present(nodes));
         saw_prompt |= prompt_present;
-        if let Some(outcome) = settled_after_scan(
-            accepted_prompt,
-            prompt_present,
-            Instant::now() >= deadline,
-            request.attempt,
-        )? {
-            return Ok(outcome);
+        if accepted_prompt && !prompt_present {
+            return Ok(BrowserConsentOutcome::Accepted);
+        }
+        let deadline_expired = Instant::now() >= deadline;
+        if accepted_prompt && deadline_expired {
+            return Err(
+                settled_after_scan(accepted_prompt, prompt_present, true, request.attempt)
+                    .err()
+                    .unwrap_or_else(|| {
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                            "browser consent action did not produce a confirmed outcome",
+                        )
+                    }),
+            );
         }
         let mut candidates = Vec::new();
         for nodes in &trees.0 {
@@ -392,6 +434,9 @@ pub async fn handle(
             // inspecting the exact approved process until every matching
             // sheet is gone, or the bounded deadline/ambiguity checks refuse.
             accepted_prompt = true;
+            // Give the browser a brief settle check even if an initial scan
+            // consumed almost the entire automatic consent window before Allow.
+            deadline = deadline.max(Instant::now() + Duration::from_secs(1));
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
@@ -401,6 +446,14 @@ pub async fn handle(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "multiple Chrome-owned remote-debugging consent sheets exposed semantic allow actions",
             ));
+        }
+        if let Some(outcome) = settled_after_scan(
+            accepted_prompt,
+            prompt_present,
+            deadline_expired,
+            request.attempt,
+        )? {
+            return Ok(outcome);
         }
         if saw_prompt && !prompt_present {
             return Err(BrowserRefusal::new(
@@ -705,5 +758,78 @@ mod tests {
             BrowserRefusalCode::BrowserWrongTargetRefused
         );
         assert_eq!(unsafe { CFGetRetainCount(ptr) }, baseline);
+    }
+
+    #[test]
+    fn non_prompt_window_truncation_does_not_discard_observed_prompt_window() {
+        use core_foundation::{
+            array::CFArray,
+            base::{CFGetRetainCount, CFRetain, TCFType},
+            string::CFString,
+        };
+        use cua_driver_core::walk_budget::WalkBudget;
+        let prompt_ref = CFArray::from_CFTypes(&[CFString::new("prompt-allow")]);
+        let bg_ref = CFArray::from_CFTypes(&[CFString::new("bg-truncated")]);
+        let prompt_ptr = prompt_ref.as_CFTypeRef();
+        let bg_ptr = bg_ref.as_CFTypeRef();
+        let prompt_base = unsafe { CFGetRetainCount(prompt_ptr) };
+        let bg_base = unsafe { CFGetRetainCount(bg_ptr) };
+
+        let collected = collect_consent_trees(&[(90, true), (7, false)], |wid| {
+            if wid == 90 {
+                let sheet = node("AXSheet", 1, Some("Allow remote debugging?"), &[]);
+                let mut allow = node("AXButton", 2, Some("Allow"), &["AXPress"]);
+                unsafe { CFRetain(prompt_ptr) };
+                allow.element_ptr = prompt_ptr as usize;
+                TreeWalkResult {
+                    nodes: vec![sheet, allow],
+                    tree_markdown: String::new(),
+                    truncated: false,
+                    depth_truncated: false,
+                    walk: WalkBudget::nodes_only(10).outcome(),
+                    window_scope: None,
+                    ax_enumeration: None,
+                }
+            } else {
+                let mut stale = node("AXButton", 1, Some("Bookmark"), &["AXPress"]);
+                unsafe { CFRetain(bg_ptr) };
+                stale.element_ptr = bg_ptr as usize;
+                TreeWalkResult {
+                    nodes: vec![stale],
+                    tree_markdown: String::new(),
+                    truncated: true,
+                    depth_truncated: false,
+                    walk: WalkBudget::nodes_only(1).outcome(),
+                    window_scope: None,
+                    ax_enumeration: None,
+                }
+            }
+        })
+        .expect("prompt window observation must survive non-prompt truncation");
+
+        assert_eq!(collected.0.len(), 1);
+        assert_eq!(unsafe { CFGetRetainCount(bg_ptr) }, bg_base);
+        drop(collected);
+        assert_eq!(unsafe { CFGetRetainCount(prompt_ptr) }, prompt_base);
+
+        // Prompt-window truncation itself still fails closed and releases references.
+        let err = collect_consent_trees(&[(90, true)], |_| {
+            let mut allow = node("AXButton", 2, Some("Allow"), &["AXPress"]);
+            unsafe { CFRetain(prompt_ptr) };
+            allow.element_ptr = prompt_ptr as usize;
+            TreeWalkResult {
+                nodes: vec![allow],
+                tree_markdown: String::new(),
+                truncated: true,
+                depth_truncated: false,
+                walk: WalkBudget::nodes_only(1).outcome(),
+                window_scope: None,
+                ax_enumeration: None,
+            }
+        })
+        .err()
+        .expect("truncated prompt window must refuse");
+        assert_eq!(err.code, BrowserRefusalCode::BrowserWrongTargetRefused);
+        assert_eq!(unsafe { CFGetRetainCount(prompt_ptr) }, prompt_base);
     }
 }

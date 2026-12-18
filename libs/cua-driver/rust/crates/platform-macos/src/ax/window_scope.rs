@@ -137,6 +137,25 @@ pub fn decide_window_scope<F>(
 where
     F: FnOnce() -> WindowOwner,
 {
+    decide_window_scope_with_menu_bar(candidates, requested, ax_windows_error, true, resolve_owner)
+}
+
+/// Like [`decide_window_scope`], with explicit control over whether `AXMenuBar`
+/// is included in the walk set.
+///
+/// Browser setup and consent scans pass `include_menu_bar = false` so closed
+/// menus (for instance, large bookmark hierarchies) are skipped while still
+/// keeping top-level `AXSheet` siblings alongside the matched `AXWindow`.
+pub fn decide_window_scope_with_menu_bar<F>(
+    candidates: &[TopLevelCandidate],
+    requested: u32,
+    ax_windows_error: Option<crate::ax::bindings::AXError>,
+    include_menu_bar: bool,
+    resolve_owner: F,
+) -> ScopeDecision
+where
+    F: FnOnce() -> WindowOwner,
+{
     let matched: Vec<usize> = candidates
         .iter()
         .enumerate()
@@ -163,28 +182,29 @@ where
 
     // Matched: walk the requested window plus the non-window top-level children.
     //
-    // The menu bar is deliberately among them. MACOS.md documents a
-    // two-snapshot menu flow whose first step reads `AXMenuBarItem` rows
-    // straight out of this window-scoped tree, and `get_window_state` is the
-    // only tool that returns a subtree — dropping AXMenuBar here would remove
-    // menu navigation with no replacement path. Keeping other non-window
-    // children is also what `browser/consent_ui.rs` relies on to reach a
-    // top-level `AXSheet` consent prompt.
-    // A sheet's own id walks the sheet alone: it hangs off its parent window,
-    // and nothing else at the top level belongs to it.
+    // The menu bar is deliberately among them when `include_menu_bar` is true.
+    // MACOS.md documents a two-snapshot menu flow whose first step reads
+    // `AXMenuBarItem` rows straight out of this window-scoped tree, and
+    // `get_window_state` is the only tool that returns a subtree — dropping
+    // AXMenuBar here would remove menu navigation with no replacement path.
+    // Keeping other non-window children is also what `browser/consent_ui.rs`
+    // relies on to reach a top-level `AXSheet` consent prompt. A sheet's own
+    // id walks the sheet alone: it hangs off its parent window, and nothing else
+    // at the top level belongs to it.
     if matched.iter().any(|&i| candidates[i].role == "AXSheet") {
         return ScopeDecision {
             scope: WindowScope::Matched,
             walk: matched,
         };
     }
-    let dialog_scope = matched.iter().any(|&i| candidates[i].is_dialog_like());
+    let exclude_menu_bar =
+        !include_menu_bar || matched.iter().any(|&i| candidates[i].is_dialog_like());
     let walk = candidates
         .iter()
         .enumerate()
         .filter(|(i, c)| {
             (c.role != "AXWindow" || matched.contains(i))
-                && !(dialog_scope && c.role == "AXMenuBar")
+                && !(exclude_menu_bar && c.role == "AXMenuBar")
         })
         .map(|(i, _)| i)
         .collect();
@@ -445,5 +465,27 @@ mod tests {
             scope_from_owner(&panel_service_owner()),
             Some(WindowScope::OwnerPidMismatch { owner_pid: 900, .. })
         ));
+    }
+
+    #[test]
+    fn matched_window_without_menu_bar_omits_menu_bar_but_keeps_sibling_sheets() {
+        let candidates = [
+            TopLevelCandidate::new("AXMenuBar", None),
+            TopLevelCandidate::new("AXSheet", None),
+            TopLevelCandidate::new("AXWindow", Some(11)),
+            TopLevelCandidate::new("AXWindow", Some(22)),
+        ];
+        let with_menu = decide_window_scope(&candidates, 22, None, never_called);
+        assert_eq!(with_menu.scope, WindowScope::Matched);
+        assert_eq!(with_menu.walk, vec![0, 1, 3]);
+
+        let without_menu =
+            decide_window_scope_with_menu_bar(&candidates, 22, None, false, never_called);
+        assert_eq!(without_menu.scope, WindowScope::Matched);
+        assert_eq!(
+            without_menu.walk,
+            vec![1, 3],
+            "browser walks must skip AXMenuBar while keeping matched AXWindow and sibling AXSheet"
+        );
     }
 }
